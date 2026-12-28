@@ -1,0 +1,464 @@
+[
+    {
+        "id": "mqtt_vitals_in",
+        "type": "mqtt in",
+        "z": "hf_tab",
+        "name": "Subscribe: Vitals",
+        "topic": "patient/+/vitals",
+        "qos": "1",
+        "datatype": "auto",
+        "broker": "mqtt_local",
+        "nl": false,
+        "rap": true,
+        "rh": 0,
+        "inputs": 0,
+        "x": 130,
+        "y": 120,
+        "wires": [
+            [
+                "fn_parse"
+            ]
+        ]
+    },
+    {
+        "id": "fn_parse",
+        "type": "function",
+        "z": "hf_tab",
+        "name": "FN-1: Parse & Enrich",
+        "func": "// Extracts patient_id from MQTT topic, parses JSON payload,\n// adds metadata. Returns null (drops message) if payload is invalid.\n\nconst parts     = msg.topic.split('/');\nconst patientId = parts.length >= 2 ? parts[1] : 'unknown';\n\nlet vitals;\ntry {\n    vitals = (typeof msg.payload === 'string')\n             ? JSON.parse(msg.payload)\n             : msg.payload;\n} catch (e) {\n    node.error('JSON parse failed: ' + e.message, msg);\n    return null;\n}\n\nif (!vitals || typeof vitals !== 'object') {\n    node.warn('Payload is not an object — dropped.');\n    return null;\n}\n\nvitals.patient_id    = patientId;\nvitals._received_at  = new Date().toISOString();\n\nmsg.payload   = vitals;\nmsg.patientId = patientId;\n\nreturn msg;",
+        "outputs": 1,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 330,
+        "y": 120,
+        "wires": [
+            [
+                "fn_anomaly"
+            ]
+        ]
+    },
+    {
+        "id": "fn_anomaly",
+        "type": "function",
+        "z": "hf_tab",
+        "name": "FN-2: Threshold Anomaly Detection",
+        "func": "\n\nconst v   = msg.payload;\nconst pid = msg.patientId || v.patient_id || 'unknown';\nconst alerts = [];\n\nfunction check(val, label, low, high, lowType, highType) {\n    if (val === null || val === undefined || isNaN(Number(val))) return;\n    const n = Number(val);\n    if (high !== null && n > high) {\n        alerts.push({\n            type: highType, vital: label, value: n, threshold: high,\n            direction: 'above',\n            severity: n > high * 1.15 ? 'CRITICAL' : 'WARNING'\n        });\n    }\n    if (low !== null && n < low) {\n        alerts.push({\n            type: lowType, vital: label, value: n, threshold: low,\n            direction: 'below',\n            severity: n < low * 0.85 ? 'CRITICAL' : 'WARNING'\n        });\n    }\n}\n\n// Core vitals\ncheck(v.heart_rate_bpm,       'heart_rate_bpm',       50,  100, 'BRADYCARDIA', 'TACHYCARDIA');\ncheck(v.spo2_pct,             'spo2_pct',             95,  null,'LOW_SPO2',    null);\ncheck(v.systolic_bp_mmhg,     'systolic_bp_mmhg',     90,  160, 'LOW_SBP',     'HIGH_SBP');\ncheck(v.diastolic_bp_mmhg,    'diastolic_bp_mmhg',    60,  100, 'LOW_DBP',     'HIGH_DBP');\ncheck(v.respiratory_rate_bpm, 'respiratory_rate_bpm', 10,  24,  'LOW_RR',      'HIGH_RR');\ncheck(v.body_temperature_c,   'body_temperature_c',   36,  38.5,'HYPOTHERMIA', 'FEVER');\n\n// 7-day weight change — computed from streaming history stored in context.\n// (The simulator no longer sends the pre-computed weight_7d_change_kg field.)\nlet wHist = context.get('wHist_' + pid) || [];\nif (v.weight_kg != null) {\n    wHist.push(Number(v.weight_kg));\n    if (wHist.length > 7) wHist = wHist.slice(-7);\n    context.set('wHist_' + pid, wHist);\n}\nconst wc = wHist.length >= 2 ? wHist[wHist.length - 1] - wHist[0] : NaN;\nif (!isNaN(wc) && wc > 2.0) {\n    alerts.push({\n        type: 'RAPID_WEIGHT_GAIN', vital: 'weight_kg (7d change)',\n        value: Math.round(wc * 100) / 100, threshold: 2.0, direction: 'above',\n        severity: wc > 3.5 ? 'CRITICAL' : 'WARNING'\n    });\n}\n\n// Peripheral edema\nconst edema = Number(v.peripheral_edema_score_0_3);\nif (!isNaN(edema) && edema >= 2) {\n    alerts.push({\n        type: 'HIGH_EDEMA', vital: 'peripheral_edema_score_0_3',\n        value: edema, threshold: 2, direction: 'above',\n        severity: edema >= 3 ? 'CRITICAL' : 'WARNING'\n    });\n}\n\nv.alerts      = alerts;\nv.has_alert   = alerts.length > 0;\nv.alert_count = alerts.length;\nmsg.payload   = v;\nmsg.patientId = pid;\n\nif (alerts.length > 0) {\n    const alertMsg = {\n        topic:    `patient/${pid}/alerts`,\n        payload: {\n            patient_id: pid,\n            timestamp:  v._received_at,\n            day_index:  v.day_index,\n            alerts:     alerts\n        },\n        patientId: pid\n    };\n    return [msg, alertMsg];\n}\n\nreturn [msg, null];",
+        "outputs": 2,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 600,
+        "y": 120,
+        "wires": [
+            [
+                "fn_dash",
+                "fn_chart",
+                "debug_vitals"
+            ],
+            [
+                "mqtt_alerts_out"
+            ]
+        ]
+    },
+    {
+        "id": "fn_dash",
+        "type": "function",
+        "z": "hf_tab",
+        "name": "FN-3: Prepare Dashboard (6 outputs)",
+        "func": "// Fans out one vitals message into 6 separate dashboard messages:\n// outputs: HR gauge, SpO2 gauge, SBP text, RR gauge, Temp text, Alert text\n\nconst v = msg.payload;\n\nconst mk = (payload, topic) => ({ payload, topic });\n\nconst alertText = v.has_alert\n    ? '⚠ ALERTS:\\n' + v.alerts\n        .map(a => `[${a.severity}] ${a.type}\\n  ${a.vital} = ${a.value}`)\n        .join('\\n')\n    : '✅  No threshold alerts';\n\nreturn [\n    [mk(v.heart_rate_bpm,       'hr')],\n    [mk(v.spo2_pct,             'spo2')],\n    [mk(v.systolic_bp_mmhg,     'sbp')],\n    [mk(v.respiratory_rate_bpm, 'rr')],\n    [mk(v.body_temperature_c,   'temp')],\n    [mk(alertText,              'alert')]\n];",
+        "outputs": 6,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 970,
+        "y": 100,
+        "wires": [
+            [
+                "gauge_hr"
+            ],
+            [
+                "gauge_spo2"
+            ],
+            [
+                "text_sbp"
+            ],
+            [
+                "gauge_rr"
+            ],
+            [
+                "text_temp"
+            ],
+            [
+                "tmpl_alerts"
+            ]
+        ]
+    },
+    {
+        "id": "fn_chart",
+        "type": "function",
+        "z": "hf_tab",
+        "name": "FN-4: Chart Data",
+        "func": "// Sends Heart Rate and SpO2 as two separate messages to ui_chart.\n// ui_chart uses msg.topic as the series name automatically.\n\nconst v = msg.payload;\n\nconst hrMsg   = { payload: v.heart_rate_bpm, topic: 'Heart Rate (bpm)' };\nconst spo2Msg = { payload: v.spo2_pct,       topic: 'SpO₂ (%)'         };\n\n// Return both from output 1 — Node-RED sends them in sequence\nreturn [[hrMsg, spo2Msg]];",
+        "outputs": 1,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 930,
+        "y": 180,
+        "wires": [
+            [
+                "chart_vitals"
+            ]
+        ]
+    },
+    {
+        "id": "debug_vitals",
+        "type": "debug",
+        "z": "hf_tab",
+        "name": "Debug Vitals",
+        "active": true,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "payload",
+        "targetType": "msg",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 910,
+        "y": 240,
+        "wires": []
+    },
+    {
+        "id": "mqtt_alerts_out",
+        "type": "mqtt out",
+        "z": "hf_tab",
+        "name": "Publish Alerts",
+        "topic": "",
+        "qos": "1",
+        "retain": "false",
+        "broker": "mqtt_local",
+        "x": 900,
+        "y": 300,
+        "wires": []
+    },
+    {
+        "id": "mqtt_pred_in",
+        "type": "mqtt in",
+        "z": "hf_tab",
+        "name": "Subscribe: Predictions",
+        "topic": "patient/+/prediction",
+        "qos": "1",
+        "datatype": "auto",
+        "broker": "mqtt_local",
+        "nl": false,
+        "rap": true,
+        "rh": 0,
+        "inputs": 0,
+        "x": 130,
+        "y": 460,
+        "wires": [
+            [
+                "fn_pred"
+            ]
+        ]
+    },
+    {
+        "id": "fn_pred",
+        "type": "function",
+        "z": "hf_tab",
+        "name": "FN-5: Format Prediction",
+        "func": "// Parses the prediction message published by 3_prediction_service.py\n// and formats it into a readable multi-line string for the dashboard.\n\nlet pred;\ntry {\n    pred = (typeof msg.payload === 'string')\n           ? JSON.parse(msg.payload)\n           : msg.payload;\n} catch (e) {\n    node.error('Prediction parse error: ' + e.message);\n    return null;\n}\n\nconst pct  = (pred.probability * 100).toFixed(1);\nconst risk = pred.predicted_risk === 1;\nconst icon = risk ? '🔴 ELEVATED RISK' : '🟢 LOW RISK';\n\nmsg.payload = [\n    `Patient : ${pred.patient_id}`,\n    `Day     : ${pred.day_index}`,\n    `Status  : ${icon}`,\n    `P(det.) : ${pct}%`,\n    `Horizon : 14-day deterioration window`,\n    `Updated : ${(pred.predicted_at || '').substring(0, 19)}`\n].join('\\n');\n\nreturn msg;",
+        "outputs": 1,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 370,
+        "y": 460,
+        "wires": [
+            [
+                "tmpl_pred"
+            ]
+        ]
+    },
+    {
+        "id": "gauge_hr",
+        "type": "ui_gauge",
+        "z": "hf_tab",
+        "name": "Heart Rate",
+        "group": "grp_vitals",
+        "order": 1,
+        "width": "3",
+        "height": "3",
+        "gtype": "gage",
+        "title": "Heart Rate",
+        "label": "bpm",
+        "format": "{{value}}",
+        "min": "30",
+        "max": "180",
+        "className": "",
+        "x": 1250,
+        "y": 20,
+        "wires": []
+    },
+    {
+        "id": "gauge_spo2",
+        "type": "ui_gauge",
+        "z": "hf_tab",
+        "name": "SpO2",
+        "group": "grp_vitals",
+        "order": 2,
+        "width": "3",
+        "height": "3",
+        "gtype": "gage",
+        "title": "SpO₂",
+        "label": "%",
+        "format": "{{value}}",
+        "min": "80",
+        "max": "100",
+        "className": "",
+        "x": 1210,
+        "y": 80,
+        "wires": []
+    },
+    {
+        "id": "text_sbp",
+        "type": "ui_text",
+        "z": "hf_tab",
+        "group": "grp_vitals",
+        "order": 3,
+        "width": "3",
+        "height": "1",
+        "name": "Systolic BP",
+        "format": "SBP: {{msg.payload}} mmHg",
+        "layout": "row-left",
+        "className": "",
+        "x": 1250,
+        "y": 140,
+        "wires": []
+    },
+    {
+        "id": "gauge_rr",
+        "type": "ui_gauge",
+        "z": "hf_tab",
+        "name": "Resp Rate",
+        "group": "grp_vitals",
+        "order": 4,
+        "width": "3",
+        "height": "3",
+        "gtype": "gage",
+        "title": "Resp. Rate",
+        "label": "brpm",
+        "format": "{{value}}",
+        "min": "5",
+        "max": "40",
+        "className": "",
+        "x": 1270,
+        "y": 200,
+        "wires": []
+    },
+    {
+        "id": "text_temp",
+        "type": "ui_text",
+        "z": "hf_tab",
+        "group": "grp_vitals",
+        "order": 5,
+        "width": "3",
+        "height": "1",
+        "name": "Temperature",
+        "format": "Temp: {{msg.payload}} °C",
+        "layout": "row-left",
+        "className": "",
+        "x": 1270,
+        "y": 280,
+        "wires": []
+    },
+    {
+        "id": "tmpl_alerts",
+        "type": "ui_template",
+        "z": "hf_tab",
+        "group": "grp_alerts",
+        "name": "Alert Display",
+        "order": 1,
+        "width": "6",
+        "height": "4",
+        "format": "<div style='font-family:monospace;font-size:13px;white-space:pre-wrap;color:#ff6b6b;padding:8px'>{{msg.payload}}</div>",
+        "storeOutMessages": false,
+        "fwdInMessages": true,
+        "resendOnRefresh": true,
+        "templateScope": "local",
+        "className": "",
+        "x": 1250,
+        "y": 340,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "tmpl_pred",
+        "type": "ui_template",
+        "z": "hf_tab",
+        "group": "grp_alerts",
+        "name": "ML Prediction",
+        "order": 2,
+        "width": "6",
+        "height": "5",
+        "format": "<div style='font-family:monospace;font-size:13px;white-space:pre-wrap;color:#7ecfff;padding:8px'>{{msg.payload}}</div>",
+        "storeOutMessages": false,
+        "fwdInMessages": true,
+        "resendOnRefresh": true,
+        "templateScope": "local",
+        "className": "",
+        "x": 600,
+        "y": 460,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "chart_vitals",
+        "type": "ui_chart",
+        "z": "hf_tab",
+        "name": "Vital Trends Chart",
+        "group": "grp_chart",
+        "order": 1,
+        "width": "12",
+        "height": "5",
+        "label": "Heart Rate & SpO₂ over time",
+        "chartType": "line",
+        "legend": "true",
+        "xformat": "auto",
+        "interpolate": "linear",
+        "nodata": "Waiting for data...",
+        "dot": false,
+        "ymin": "",
+        "ymax": "",
+        "removeOlder": "150",
+        "removeOlderUnit": "3600",
+        "cutout": 0,
+        "useOneColor": false,
+        "useUTC": false,
+        "colors": [
+            "#e74c3c",
+            "#2980b9",
+            "#2ecc71"
+        ],
+        "outputs": 1,
+        "useDifferentColor": false,
+        "className": "",
+        "x": 1130,
+        "y": 440,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "6c7860ed21e4cd70",
+        "type": "aedes broker",
+        "z": "hf_tab",
+        "name": "Aedes MQTT Broker",
+        "mqtt_port": 1883,
+        "mqtt_ws_bind": "port",
+        "mqtt_ws_port": "",
+        "mqtt_ws_path": "",
+        "cert": "",
+        "key": "",
+        "ca": "",
+        "certname": "",
+        "keyname": "",
+        "caname": "",
+        "persistence_bind": "memory",
+        "dburl": "",
+        "persist_to_file": false,
+        "usetls": false,
+        "x": 150,
+        "y": 40,
+        "wires": [
+            [],
+            []
+        ]
+    },
+    {
+        "id": "mqtt_local",
+        "type": "mqtt-broker",
+        "name": "localhost:1883",
+        "broker": "localhost",
+        "port": "1883",
+        "clientid": "nodered-hf-monitor",
+        "autoConnect": true,
+        "usetls": false,
+        "protocolVersion": "4",
+        "keepalive": "60",
+        "cleansession": true,
+        "birthTopic": "",
+        "birthQos": "0",
+        "birthPayload": "",
+        "birthMsg": {},
+        "closeTopic": "",
+        "closeQos": "0",
+        "closePayload": "",
+        "closeMsg": {},
+        "willTopic": "",
+        "willQos": "0",
+        "willPayload": "",
+        "willMsg": {},
+        "sessionExpiry": ""
+    },
+    {
+        "id": "grp_vitals",
+        "type": "ui_group",
+        "name": "Live Vitals",
+        "tab": "ui_tab_hf",
+        "order": 1,
+        "disp": true,
+        "width": "6",
+        "collapse": false
+    },
+    {
+        "id": "grp_alerts",
+        "type": "ui_group",
+        "name": "Alerts & ML Prediction",
+        "tab": "ui_tab_hf",
+        "order": 2,
+        "disp": true,
+        "width": "6",
+        "collapse": false
+    },
+    {
+        "id": "grp_chart",
+        "type": "ui_group",
+        "name": "Vital Trends",
+        "tab": "ui_tab_hf",
+        "order": 3,
+        "disp": true,
+        "width": "12",
+        "collapse": false
+    },
+    {
+        "id": "ui_tab_hf",
+        "type": "ui_tab",
+        "name": "HF Monitor",
+        "icon": "dashboard",
+        "disabled": false,
+        "hidden": false
+    },
+    {
+        "id": "7d580bfb1c9e275d",
+        "type": "global-config",
+        "env": [],
+        "modules": {
+            "node-red-dashboard": "3.6.6",
+            "node-red-contrib-aedes": "1.4.0"
+        }
+    }
+]
