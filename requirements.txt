@@ -1,0 +1,9 @@
+pandas
+numpy
+scikit-learn
+joblib
+paho-mqtt
+pymongo
+matplotlib
+seaborn
+python-dotenv
